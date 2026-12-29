@@ -30,6 +30,7 @@ header('X-Content-Type-Options: nosniff');
 header('X-Frame-Options: DENY');
 
 require __DIR__ . '/config.php';
+require __DIR__ . '/akses.php';
 
 // Fallback defensif kalau config.php yang dipakai masih versi lama (belum punya
 // $DB_PORT / $API_TOKEN / $ALLOWED_ORIGIN / $FORCE_HTTPS) — aplikasi tetap jalan
@@ -117,18 +118,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET' && ($_GET['action'] ?? '') === 'ping') 
   respond(['ok' => true, 'time' => date('c')]);
 }
 
+// --- Siapa yang meminta (sesi dari login.php) ---
+$akun = akunSesi();
+$rahasia = hash('sha256', __DIR__ . $DB_PASS);
+/** 401 = belum login, 403 = bukan hak akun ini. */
+function tolak(?array $akun): void {
+  respond(['error' => $akun === null ? 'belum_login' : 'tidak_berhak'], $akun === null ? 401 : 403);
+}
+
 try {
   $port = (int)$DB_PORT;
   $pdo = new PDO(
-    "mysql:host={$DB_HOST};dbname={$DB_NAME};charset=utf8mb4",
+    "mysql:host={$DB_HOST};port={$port};dbname={$DB_NAME};charset=utf8mb4",
     $DB_USER,
     $DB_PASS,
     [
       PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
       PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
       PDO::ATTR_EMULATE_PREPARES   => false,
-      PDO::ATTR_PERSISTENT         => true,
-      PDO::ATTR_TIMEOUT            => 5,
+      
     ]
   );
   // Samakan zona waktu kolom updated_at dengan WIB (Kabupaten Jember).
@@ -184,6 +192,7 @@ if ($method === 'GET') {
       $escaped = str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $prefix);
       $stmt->execute([':p' => $escaped . '%']);
       $keys = array_column($stmt->fetchAll(), 'storage_key');
+      $keys = array_values(array_filter($keys, function ($k) use ($akun) { return boleh($akun, (string)$k, 'baca'); }));
       respond(['keys' => $keys]);
     } catch (PDOException $e) {
       error_log('[storage.php] list failed: ' . $e->getMessage());
@@ -193,6 +202,7 @@ if ($method === 'GET') {
 
   if ($action === 'get') {
     $key = validateKey($_GET['key'] ?? '');
+    if (!boleh($akun, $key, 'baca')) tolak($akun);
 
     try {
       $stmt = $pdo->prepare(
@@ -206,7 +216,7 @@ if ($method === 'GET') {
     }
 
     if ($row === false) respond(null); // key belum ada, sama seperti localStorage.getItem() -> null
-    respond(['key' => $key, 'value' => $row['storage_value'], 'shared' => false]);
+    respond(['key' => $key, 'value' => saringBaca($akun, $key, (string)$row['storage_value'], $rahasia), 'shared' => false]);
   }
 
   respond(['error' => 'unknown_action'], 400);
@@ -236,6 +246,7 @@ if ($method === 'POST') {
   $key = validateKey($body['key'] ?? '');
 
   if ($action === 'set') {
+    if (!boleh($akun, $key, 'tulis')) tolak($akun);
     $value = $body['value'] ?? '';
     if (!is_string($value) && !is_numeric($value)) {
       respond(['error' => 'invalid_value_type', 'message' => 'value harus berupa string'], 400);
@@ -246,6 +257,12 @@ if ($method === 'POST') {
     }
 
     try {
+      if (awalan($key, 'activity-log:') || awalan($key, 'mutasi-') || awalan($key, 'operator-accounts:')) {
+        $q = $pdo->prepare("SELECT storage_value FROM app_storage WHERE storage_key = :k LIMIT 1");
+        $q->execute([':k' => $key]);
+        $lama = $q->fetchColumn();
+        $value = saringTulis($akun, $key, $value, $lama === false ? null : (string)$lama);
+      }
       $stmt = $pdo->prepare(
         "INSERT INTO app_storage (storage_key, storage_value) VALUES (:k, :v)
          ON DUPLICATE KEY UPDATE storage_value = VALUES(storage_value)"
@@ -256,10 +273,11 @@ if ($method === 'POST') {
       respond(['error' => 'query_failed'], 500);
     }
     writeAudit($pdo, $key, 'set');
-    respond(['key' => $key, 'value' => $value, 'shared' => false]);
+    respond(['key' => $key, 'value' => saringBaca($akun, $key, $value, $rahasia), 'shared' => false]);
   }
 
   if ($action === 'delete') {
+    if (!boleh($akun, $key, 'hapus')) tolak($akun);
     try {
       $stmt = $pdo->prepare("DELETE FROM app_storage WHERE storage_key = :k");
       $stmt->execute([':k' => $key]);
